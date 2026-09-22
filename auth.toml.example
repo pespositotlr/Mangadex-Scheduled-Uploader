@@ -1,0 +1,13 @@
+# auth.toml — YOUR CREDENTIALS (keep this git-ignored!)
+# Copy this file, fill it in, and make sure auth.toml is in your .gitignore.
+
+[auth]
+username  = "your_mangadex_username"
+password  = "your_mangadex_password"
+
+# Your scanlation group UUID(s) — used for every series by default.
+# Find your group UUID in your group's MangaDex URL:
+#   https://mangadex.org/group/YOUR-UUID-HERE/your-group-name
+# You can list multiple groups if more than one should be credited:
+#   group_ids = ["uuid-1", "uuid-2"]
+group_ids = ["your-group-uuid-here"]
