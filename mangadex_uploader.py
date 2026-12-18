@@ -45,6 +45,9 @@ from zoneinfo import ZoneInfo
 BASE_URL           = "https://api.mangadex.org"
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "gif"}
 BATCH_SIZE         = 5
+BATCH_RETRIES      = 4                  # extra tries for a failed batch
+RETRY_BACKOFF      = [10, 30, 60, 120]  # seconds before each retry
+REQUEST_TIMEOUT    = (30, 300)          # connect / read seconds for a page batch
 TIMEZONE           = ZoneInfo("America/New_York")
 
 SCRIPT_DIR       = os.path.dirname(os.path.abspath(__file__))
@@ -251,59 +254,94 @@ def extract_images(zip_path: str, extract_dir: str) -> list[dict]:
 # Image uploading
 # ─────────────────────────────────────────────
 
-def upload_images(token: str, session_id: str, pages: list[dict]) -> list[dict]:
+class PartialUploadAborted(Exception):
+    """Pages are missing and a partial chapter must not be committed."""
+
+
+def upload_batch(token: str, session_id: str, batch: list[dict], label: str) -> tuple[list[dict], list[dict]]:
+    """POST one batch of pages. Returns (uploaded session files, pages that did not make it)."""
+    handles = []
+    try:
+        files = []
+        for idx, page in enumerate(batch, start=1):
+            fh = open(page["path"], "rb")
+            handles.append(fh)
+            files.append((f"file{idx}", (page["filename"], fh, f"image/{page['extension']}")))
+        r = requests.post(
+            f"{BASE_URL}/upload/{session_id}",
+            headers=auth_headers(token),
+            files=files,
+            timeout=REQUEST_TIMEOUT,
+        )
+    except Exception as e:
+        print(f"[Upload] {label}: {type(e).__name__}: {e}")
+        return [], list(batch)
+    finally:
+        for fh in handles:
+            fh.close()
+
+    if not r.ok:
+        print(f"[Upload] {label} failed entirely: {r.status_code}")
+        print(r.text[:500])
+        return [], list(batch)
+
+    try:
+        body = r.json()
+    except ValueError:
+        print(f"[Upload] {label}: reply was not JSON ({r.status_code})")
+        return [], list(batch)
+    uploaded = []
+    sent     = {p["filename"] for p in batch}
+    for session_file in body.get("data", []) or []:
+        if session_file["attributes"]["originalFileName"] not in sent:
+            continue
+        uploaded.append({
+            "id":       session_file["id"],
+            "filename": session_file["attributes"]["originalFileName"],
+        })
+    names  = {u["filename"] for u in uploaded}
+    failed = [p for p in batch if p["filename"] not in names]
+    print(f"[Upload] {label}: ✓ {len(uploaded)} uploaded, ✗ {len(failed)} failed")
+    for err in body.get("errors", []) or []:
+        print(f"  [Error] {err.get('detail', err)}")
+    return uploaded, failed
+
+
+def upload_images(token: str, session_id: str, pages: list[dict], allow_partial_prompt: bool = True) -> list[dict]:
+    """Upload all pages in batches, retrying a failed batch (only its missing pages)
+    with a backoff. If pages are still missing, either ask (interactive) or raise
+    PartialUploadAborted (unattended / --no-partial) so nothing partial is committed."""
     successful = []
     failed     = []
     batches    = [pages[i:i + BATCH_SIZE] for i in range(0, len(pages), BATCH_SIZE)]
 
     for batch_num, batch in enumerate(batches, start=1):
         print(f"[Upload] Uploading batch {batch_num}/{len(batches)} ({len(batch)} file(s))...")
-        files = [
-            (
-                f"file{idx}",
-                (page["filename"], open(page["path"], "rb"), f"image/{page['extension']}"),
-            )
-            for idx, page in enumerate(batch, start=1)
-        ]
-        try:
-            r = requests.post(
-                f"{BASE_URL}/upload/{session_id}",
-                headers=auth_headers(token),
-                files=files,
-            )
-            for _, (_, fh, _) in files:
-                fh.close()
-
-            if r.ok:
-                data = r.json().get("data", [])
-                for session_file in data:
-                    successful.append({
-                        "id":       session_file["id"],
-                        "filename": session_file["attributes"]["originalFileName"],
-                    })
-                uploaded_filenames = {s["filename"] for s in successful}
-                for page in batch:
-                    if page["filename"] not in uploaded_filenames:
-                        failed.append(page)
-                print(f"[Upload] Batch {batch_num}: ✓ {len(data)} uploaded, ✗ {len(batch) - len(data)} failed")
-                for err in r.json().get("errors", []):
-                    print(f"  [Error] {err.get('detail', err)}")
-            else:
-                print(f"[Upload] Batch {batch_num} failed entirely: {r.status_code}")
-                print(r.text)
-                failed.extend(batch)
-        except Exception as e:
-            import traceback
-            print(f"[Upload] Exception during batch {batch_num}: {e}")
-            traceback.print_exc()
-            failed.extend(batch)
+        remaining = batch
+        for attempt in range(BATCH_RETRIES + 1):
+            label = f"Batch {batch_num}" + (f" (retry {attempt}/{BATCH_RETRIES})" if attempt else "")
+            uploaded, remaining = upload_batch(token, session_id, remaining, label)
+            successful.extend(uploaded)
+            if not remaining:
+                break
+            if attempt < BATCH_RETRIES:
+                wait = RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)]
+                print(f"[Upload] {len(remaining)} page(s) of batch {batch_num} missing; retrying in {wait}s...")
+                time.sleep(wait)
+        failed.extend(remaining)
 
     if failed:
-        print(f"\n[Upload] WARNING: {len(failed)} page(s) failed to upload:")
+        print(f"\n[Upload] WARNING: {len(failed)} of {len(pages)} page(s) failed to upload after retries:")
         for p in failed:
             print(f"  - {p['filename']}")
-        if input("Continue with partial upload? (y/n): ").strip().lower() != "y":
-            sys.exit(1)
+        if not allow_partial_prompt:
+            raise PartialUploadAborted(f"{len(failed)} page(s) missing")
+        try:
+            answer = input("Continue with partial upload? (y/n): ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer != "y":
+            raise PartialUploadAborted(f"{len(failed)} page(s) missing")
 
     print(f"[Upload] {len(successful)} page(s) successfully uploaded.")
     return successful
@@ -406,6 +444,9 @@ def main():
                         help="Chapter subtitle (optional)")
     parser.add_argument("--schedule", default=None,
                         help='Upload at this Eastern time: "YYYY-MM-DD HH:MM:SS"')
+    parser.add_argument("--no-partial", action="store_true",
+                        help="Never commit a chapter with missing pages: abort the session instead "
+                             "(also the default when stdin is not a terminal)")
 
     args = parser.parse_args()
 
@@ -467,10 +508,24 @@ def main():
             session_id = create_new_session(token, manga_id, group_ids)
 
         # ── Upload pages ──────────────────────────
-        successful = upload_images(token, session_id, pages)
+        allow_prompt = not args.no_partial and sys.stdin is not None and sys.stdin.isatty()
+        try:
+            successful = upload_images(token, session_id, pages, allow_partial_prompt=allow_prompt)
+        except PartialUploadAborted as e:
+            print(f"[Error] {e}. Not committing a partial chapter.")
+            abandon_session(token, session_id)
+            if use_edit_session:
+                print("[Error] The existing chapter on MangaDex was left unchanged.")
+            sys.exit(1)
 
         if not successful:
             print("[Error] No pages uploaded successfully. Aborting.")
+            abandon_session(token, session_id)
+            sys.exit(1)
+
+        if len(successful) != len(pages) and not allow_prompt:
+            print(f"[Error] {len(successful)} of {len(pages)} pages in the session. Not committing.")
+            abandon_session(token, session_id)
             sys.exit(1)
 
         # ── Commit ────────────────────────────────

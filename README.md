@@ -88,6 +88,9 @@ python mangadex_uploader.py --series SERIES_CONFIG --zip ZIP_PATH --chapter NUM 
 | `--volume` | No | Volume number, e.g. `1` |
 | `--title` | No | Chapter subtitle, if it has one (not the series title) |
 | `--schedule` | No | Upload at this Eastern time: `"YYYY-MM-DD HH:MM:SS"` |
+| `--no-partial` | No | Never commit a chapter with missing pages: abandon the upload session instead. This is also what happens when stdin is not a terminal (e.g. run by another script). |
+
+A failed page batch is retried up to 4 times (10s, 30s, 60s, 120s apart) before its pages count as missing. If pages are still missing, an interactive run asks whether to commit the partial chapter; an unattended run (or `--no-partial`) abandons the session, so an existing chapter is left unchanged.
 
 ### Examples
 
