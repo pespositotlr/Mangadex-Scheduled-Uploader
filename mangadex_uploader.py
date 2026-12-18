@@ -46,6 +46,7 @@ BASE_URL           = "https://api.mangadex.org"
 ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "gif"}
 BATCH_SIZE         = 5
 BATCH_RETRIES      = 4                  # extra tries for a failed batch
+EDIT_VERSION_TRIES = 6                  # version numbers to try when an edit session gets 409 (stale version)
 RETRY_BACKOFF      = [10, 30, 60, 120]  # seconds before each retry
 REQUEST_TIMEOUT    = (30, 300)          # connect / read seconds for a page batch
 TIMEZONE           = ZoneInfo("America/New_York")
@@ -206,12 +207,20 @@ def create_new_session(token: str, manga_id: str, group_ids: list[str]) -> str:
 
 def create_edit_session(token: str, chapter_id: str, chapter_version: int) -> str:
     """Start an edit session for an existing chapter, replacing all its pages."""
-    print(f"[Session] Creating edit session for chapter {chapter_id} (version {chapter_version})...")
-    r = requests.post(
-        f"{BASE_URL}/upload/begin/{chapter_id}",
-        headers={**auth_headers(token), "Content-Type": "application/json"},
-        json={"version": chapter_version},
-    )
+    # The chapter search can report an old version for a while after an edit, and MangaDex then
+    # answers 409 optimistic_lock_exception. Try the next few version numbers before giving up.
+    version = int(chapter_version)
+    for attempt in range(EDIT_VERSION_TRIES):
+        print(f"[Session] Creating edit session for chapter {chapter_id} (version {version})...")
+        r = requests.post(
+            f"{BASE_URL}/upload/begin/{chapter_id}",
+            headers={**auth_headers(token), "Content-Type": "application/json"},
+            json={"version": version},
+        )
+        if r.ok or r.status_code != 409 or "optimistic_lock" not in r.text:
+            break
+        print(f"[Session] Version {version} is out of date (409); trying version {version + 1}...")
+        version += 1
     if not r.ok:
         print(f"[Session] Failed to create edit session: {r.status_code} {r.text}")
         sys.exit(1)
